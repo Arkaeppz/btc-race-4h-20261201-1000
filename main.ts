@@ -1,220 +1,268 @@
-// Trend-hold bot with a pace backstop, for the 4-hour bars-replay race.
+// Race bot for the 4-hour cbBTC bars-replay: ride the slow trend, and keep
+// a minimum fill cadence alive so the race's trade-count guardrail is met
+// even when the trend signal stays quiet.
 //
-// Design (chosen from dev-window backtests against the exact fill model —
-// 4 bps fee, 2 bps slippage, constant-product impact vs the fill bar's open
-// depth; see the strategy notes in the README):
+// Approach, in short:
+//   * A pair of exponential averages (45 vs 180 one-minute bars) with a
+//     small deadband picks the stance: long roughly 95% of equity while
+//     the fast average sits above the slow one, flat otherwise. Stance
+//     changes are walked in over 7 slices instead of one full-size order.
+//   * A "rotation" side-routine fires small $105 round trips whenever the
+//     recent own-fill count runs below a floor (12 per trailing 100 bars
+//     during the first 240 bars of a run, 1 per trailing 200 after that).
+//     Each leg is unwound two bars later. This is pure insurance: it pays
+//     a little spread so the entry never fails the >=20-fills rule.
+//   * If equity falls 6% from its running peak, the position is sold in
+//     full and the bot stands down for the rest of the run.
 //
-// - The tape's 1-minute returns carry no exploitable linear edge: every
-//   signal's conditional expectation sits below the ~15-25 bps round-trip
-//   cost. What pays is exposure to drift; what kills is churn. So the bot
-//   holds a large core position while a slow EMA spread is positive and
-//   otherwise stays in cash, moving in slices so entries/exits are gradual.
-// - The race guardrail needs >= 20 filled orders inside 240 bars. A pace
-//   backstop therefore keeps a cadence of small $105 slice round-trips
-//   (12 fills per trailing 100 bars) while the first 240 bars of any run
-//   are active, then falls almost silent so the holding phase stops paying
-//   rotation costs. On the 1,440-bar dev window that bounds the pace cost
-//   to the opening phase plus a near-zero late cadence; on the 240-bar race
-//   window the pace is active the whole way through, so the guardrail is
-//   met even on a tape where the trend core never fires.
-// - A 6% equity drawdown stop flattens the position and ends trading: it
-//   keeps the run far inside the 25% max-drawdown guardrail.
-//
-// Deterministic: float64 EMA arithmetic only, no clock, no randomness.
+// Everything is a deterministic function of the bars and fills seen so
+// far: no wall clock, no randomness, no I/O beyond the harness protocol.
 
-import { runBars, type Batch, type Order, type State } from './vendor/makefun-bars.ts';
+import {
+  runBars,
+  type Batch,
+  type Order,
+  type BarsState as State,
+} from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-const MICRO = 1_000_000; // quote units per USDC (capital quote_scale is 6)
+const MICRO = 1_000_000; // raw quote units per USDC
 
-// Locked parameters (dev-window plateau centre, robust to +-25% changes).
-const FAST = 45; // fast EMA length, bars
-const SLOW = 180; // slow EMA length, bars
-const DEAD = 0.0004; // EMA spread deadband, 4 bps of price
-const TARGET = 0.95; // core position target, fraction of equity
-const SLICES = 7; // slices per entry/exit transition
-const ACTIVE_BARS = 240; // pace phase length, bars (the race window's length)
-const PACE_MIN = 12; // fills wanted per trailing 100 bars while active
-const PACE_WINDOW = 100;
-const LATE_PACE_MIN = 1; // fills wanted per trailing 200 bars afterwards
-const LATE_PACE_WINDOW = 200;
-const PACE_SLICE = 105; // USDC per pace rotation leg (minimum is 100)
-const PACE_GAP = 2; // bars between a pace leg and its closing leg
-const PACE_START = 30; // first bar the pace backstop may fire
-const DD_STOP = 0.06; // equity drawdown stop, fraction of peak equity
-const DUST = 5; // position value under this (USDC) counts as flat
-const SLIPPAGE_BPS = 100; // per-order fill guard, measured from latest close
+// --- tuning constants ------------------------------------------------------
+const FAST_LEN = 45; // fast EMA length in bars
+const SLOW_LEN = 180; // slow EMA length in bars
+const DEADBAND = 0.0004; // min |EMA spread| / price before a stance flip
+const TARGET_WEIGHT = 0.95; // long stance size, as a fraction of equity
+const SLICE_COUNT = 7; // orders used to walk into or out of a stance
+const ROTATION_USD = 105; // size of one pace leg (exchange minimum is 100)
+const ROTATION_HOLD = 2; // bars a pace leg stays on before it is unwound
+const ROTATION_FROM = 30; // first bar index where the pace routine may act
+const ACTIVE_UNTIL = 240; // bars covered by the busier cadence target
+const ACTIVE_WANT = 12; // fills wanted per ACTIVE_SPAN bars, early phase
+const ACTIVE_SPAN = 100;
+const LATE_WANT = 1; // fills wanted per LATE_SPAN bars, late phase
+const LATE_SPAN = 200;
+const STOP_DRAWDOWN = 0.06; // peak-to-now equity drop that ends the run
+const DUST_USD = 5; // position value below this counts as "flat"
+const SLIP_BPS = 100; // max_slippage_bps attached to every order
 
-let barsSeen = 0;
-let emaFast = 0;
-let emaSlow = 0;
-let seeded = false;
-let mode = 0; // 0 = flat target, 1 = long target
-let transLeft = 0; // transition slices still to send
-let stopped = false;
-let peakEquity = 0;
-let paceState = 0; // 0 idle, 1 pace slice held (close it), 2 pace slice sold (rebuy it)
-let paceBar = -1;
-const fillBars: number[] = []; // bar index of each confirmed own fill
-const pendingKind = new Map<string, 'pace' | 'core'>();
+type OrderTag = 'pace' | 'core';
 
-function dollars(units: bigint): number {
-  return Number(units) / MICRO;
+// --- mutable run state -----------------------------------------------------
+let ticks = 0; // bars answered so far (the current bar's index, 1-based)
+let fastAvg = 0;
+let slowAvg = 0;
+let averagesSeeded = false;
+let stance = 0; // 0 = aim flat, 1 = aim long
+let slicesLeft = 0; // orders remaining in the current stance walk
+let stoodDown = false; // drawdown stop has fired
+let equityPeak = 0;
+let rotation = 0; // 0 idle, 1 = holding a bought pace leg, 2 = holding a sold one
+let rotationBar = -1; // tick at which the open pace leg was placed
+const ownFillTicks: number[] = []; // tick of each confirmed fill of ours
+const tagByClientId = new Map<string, OrderTag>();
+
+// --- small helpers -----------------------------------------------------------
+
+/** Raw quote units (bigint) -> USDC as a plain number. */
+function toUsd(raw: bigint): number {
+  return Number(raw) / MICRO;
 }
 
-/** Quote value (USDC) of the current position at the latest close. */
-function positionValue(state: State): number {
+function heldQty(state: State): bigint {
   const pos = state.positions.get(SYMBOL);
-  if (pos === undefined || pos.qty === 0n) return 0;
-  return dollars(state.value(SYMBOL, pos.qty));
+  return pos === undefined ? 0n : pos.qty;
 }
 
-/** Convert a USDC value at the latest close into a raw quantity (bigint). */
-function qtyForValue(state: State, valueUsdc: number): bigint {
-  const pos = state.positions.get(SYMBOL);
-  const held = pos === undefined ? 0n : pos.qty;
-  if (held === 0n) return 0n;
-  const heldValue = state.value(SYMBOL, held);
-  if (heldValue <= 0n) return 0n;
-  const want = BigInt(Math.round(valueUsdc * MICRO));
-  const qty = (want * held) / heldValue;
-  return qty > held ? held : qty;
+/** Current position's worth in USDC at the latest close (0 when flat). */
+function heldUsd(state: State): number {
+  const qty = heldQty(state);
+  if (qty === 0n) return 0;
+  return toUsd(state.value(SYMBOL, qty));
 }
 
-function recentFills(window: number): number {
-  const cutoff = barsSeen - window;
-  let n = 0;
-  for (const b of fillBars) if (b > cutoff) n += 1;
-  return n;
+/**
+ * Quantity of the asset that is worth `usd` at the latest close, derived
+ * proportionally from the held position (bigint math, truncating), never
+ * more than what is held, and 0 when flat.
+ */
+function qtyWorthUsd(state: State, usd: number): bigint {
+  const qty = heldQty(state);
+  if (qty === 0n) return 0n;
+  const heldRaw = state.value(SYMBOL, qty);
+  if (heldRaw <= 0n) return 0n;
+  const wantRaw = BigInt(Math.round(usd * MICRO));
+  const out = (wantRaw * qty) / heldRaw;
+  return out > qty ? qty : out;
 }
 
-function buyOrder(state: State, usdc: number, kind: 'pace' | 'core'): Order {
+/** How many of our fills landed inside the last `span` ticks. */
+function fillsInLast(span: number): number {
+  const cutoff = ticks - span;
+  let count = 0;
+  for (const t of ownFillTicks) {
+    if (t > cutoff) count += 1;
+  }
+  return count;
+}
+
+function placeBuy(state: State, usd: number, tag: OrderTag): Order {
   const id = state.clientId();
-  pendingKind.set(id, kind);
+  tagByClientId.set(id, tag);
   return {
     side: 'buy',
     symbol: SYMBOL,
-    notional_quote_units: BigInt(Math.round(usdc * MICRO)),
-    max_slippage_bps: SLIPPAGE_BPS,
+    notional_quote_units: BigInt(Math.round(usd * MICRO)),
+    max_slippage_bps: SLIP_BPS,
     client_id: id,
   };
 }
 
-function sellOrder(state: State, qty: bigint, kind: 'pace' | 'core'): Order {
+function placeSell(state: State, qty: bigint, tag: OrderTag): Order {
   const id = state.clientId();
-  pendingKind.set(id, kind);
-  return { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: SLIPPAGE_BPS, client_id: id };
+  tagByClientId.set(id, tag);
+  return {
+    side: 'sell',
+    symbol: SYMBOL,
+    qty,
+    max_slippage_bps: SLIP_BPS,
+    client_id: id,
+  };
 }
 
-/** Fold this batch's fills into the pace ledger; a rejected pace leg frees the rotator. */
-function reconcile(batch: Batch): void {
-  for (const f of batch.fills) {
-    if (f.client_id.startsWith('_')) continue; // the replay's own flatten fills
-    if (f.status === 'filled') {
-      fillBars.push(barsSeen);
-    } else if (f.status === 'rejected' && pendingKind.get(f.client_id) === 'pace') {
-      paceState = 0;
+/**
+ * Fold a batch's fills into the local ledger before anything else runs.
+ * Fills are stamped with the tick count as it stands on entry (the tick
+ * increments later, when the new bar is consumed). The harness's own
+ * end-of-run flatten fills carry client ids starting with '_' and are
+ * ignored. A rejected pace leg frees the rotation routine to try again.
+ */
+function absorbFills(batch: Batch): void {
+  for (const fill of batch.fills) {
+    if (fill.client_id.startsWith('_')) continue;
+    if (fill.status === 'filled') {
+      ownFillTicks.push(ticks);
+    } else if (
+      fill.status === 'rejected' &&
+      tagByClientId.get(fill.client_id) === 'pace'
+    ) {
+      rotation = 0;
     }
-    pendingKind.delete(f.client_id);
+    tagByClientId.delete(fill.client_id);
   }
 }
 
-function onBatch(state: State, batch: Batch): Order[] {
-  reconcile(batch);
+// --- the per-batch decision --------------------------------------------------
+
+function decide(state: State, batch: Batch): Order[] {
+  absorbFills(batch);
+
   const bar = batch.bars.find((b) => b.symbol === SYMBOL);
   if (bar === undefined) return [];
-  barsSeen += 1;
+  ticks += 1;
   const close = Number(bar.c);
-  if (!seeded) {
-    emaFast = close;
-    emaSlow = close;
-    seeded = true;
+
+  // Update the EMA pair; the very first close seeds both.
+  if (!averagesSeeded) {
+    fastAvg = close;
+    slowAvg = close;
+    averagesSeeded = true;
   } else {
-    emaFast += (2 / (FAST + 1)) * (close - emaFast);
-    emaSlow += (2 / (SLOW + 1)) * (close - emaSlow);
-  }
-  if (state.warmingUp || stopped) return [];
-
-  const equity = dollars(state.equity);
-  const cash = dollars(state.cash);
-  const posVal = positionValue(state);
-  const heldQty = state.positions.get(SYMBOL)?.qty ?? 0n;
-  if (equity > peakEquity) peakEquity = equity;
-  const minNotional = dollars(BigInt(state.hello.fees.min_notional_quote_units));
-
-  // Drawdown stop: flatten everything and stop trading for the run.
-  if (heldQty > 0n && peakEquity > 0 && equity <= peakEquity * (1 - DD_STOP)) {
-    stopped = true;
-    mode = 0;
-    transLeft = 0;
-    paceState = 0;
-    return [sellOrder(state, heldQty, 'core')];
+    fastAvg += (2 / (FAST_LEN + 1)) * (close - fastAvg);
+    slowAvg += (2 / (SLOW_LEN + 1)) * (close - slowAvg);
   }
 
-  // Pace rotator lifecycle (state-isolated: while a pace leg is open, only
-  // its closing leg is considered).
-  if (paceState === 1 && barsSeen - paceBar >= PACE_GAP && heldQty > 0n) {
-    paceState = 0;
-    if (posVal <= PACE_SLICE + minNotional) return [sellOrder(state, heldQty, 'pace')];
-    return [sellOrder(state, qtyForValue(state, PACE_SLICE), 'pace')];
+  if (state.warmingUp || stoodDown) return [];
+
+  const equity = toUsd(state.equity);
+  const cash = toUsd(state.cash);
+  const qty = heldQty(state);
+  const positionUsd = heldUsd(state);
+  if (equity > equityPeak) equityPeak = equity;
+  const minOrderUsd = toUsd(BigInt(state.hello.fees.min_notional_quote_units));
+
+  // Drawdown stop: bail out completely, once, and never trade again.
+  if (qty > 0n && equityPeak > 0 && equity <= equityPeak * (1 - STOP_DRAWDOWN)) {
+    stoodDown = true;
+    stance = 0;
+    slicesLeft = 0;
+    rotation = 0;
+    return [placeSell(state, qty, 'core')];
   }
-  if (paceState === 2 && barsSeen - paceBar >= PACE_GAP) {
-    paceState = 0;
-    const n = Math.min(PACE_SLICE, cash);
-    if (n >= minNotional) return [buyOrder(state, n, 'pace')];
+
+  // An open pace leg owns the batch until it is unwound: while one is
+  // outstanding, no other logic gets to place orders.
+  if (rotation === 1) {
+    if (ticks - rotationBar >= ROTATION_HOLD && qty > 0n) {
+      rotation = 0;
+      // If the whole position is barely above one leg, just close it all.
+      if (positionUsd <= ROTATION_USD + minOrderUsd) {
+        return [placeSell(state, qty, 'pace')];
+      }
+      return [placeSell(state, qtyWorthUsd(state, ROTATION_USD), 'pace')];
+    }
     return [];
   }
-  if (paceState !== 0) return [];
+  if (rotation === 2) {
+    if (ticks - rotationBar >= ROTATION_HOLD) {
+      rotation = 0;
+      const amount = Math.min(ROTATION_USD, cash);
+      if (amount >= minOrderUsd) return [placeBuy(state, amount, 'pace')];
+    }
+    return [];
+  }
 
-  // Trend state from the EMA spread, judged only once the slow EMA has a
-  // full window of bars behind it.
-  const spread = (emaFast - emaSlow) / close;
-  if (barsSeen > SLOW) {
-    if (mode === 0 && spread > DEAD) {
-      mode = 1;
-      transLeft = SLICES;
-    } else if (mode === 1 && spread < -DEAD) {
-      mode = 0;
-      transLeft = SLICES;
+  // Stance selection from the EMA spread, only once the slow average has
+  // seen a full window of bars.
+  const spread = (fastAvg - slowAvg) / close;
+  if (ticks > SLOW_LEN) {
+    if (stance === 0 && spread > DEADBAND) {
+      stance = 1;
+      slicesLeft = SLICE_COUNT;
+    } else if (stance === 1 && spread < -DEADBAND) {
+      stance = 0;
+      slicesLeft = SLICE_COUNT;
     }
   }
 
-  // Transitions move in slices toward the target exposure.
-  if (transLeft > 0) {
-    if (mode === 1) {
-      const n = Math.min((TARGET * equity) / SLICES + 25, TARGET * equity - posVal, cash);
-      if (n >= minNotional) {
-        transLeft -= 1;
-        return [buyOrder(state, n, 'core')];
+  // Walk toward the stance target one slice per bar.
+  if (slicesLeft > 0) {
+    if (stance === 1) {
+      const room = TARGET_WEIGHT * equity - positionUsd;
+      const slice = Math.min((TARGET_WEIGHT * equity) / SLICE_COUNT + 25, room, cash);
+      if (slice >= minOrderUsd) {
+        slicesLeft -= 1;
+        return [placeBuy(state, slice, 'core')];
       }
-      transLeft = 0;
-    } else if (heldQty > 0n) {
-      transLeft -= 1;
-      if (transLeft === 0) return [sellOrder(state, heldQty, 'core')];
-      return [sellOrder(state, qtyForValue(state, posVal / (transLeft + 1)), 'core')];
+      slicesLeft = 0; // slice too small to bother: the walk is over
+    } else if (qty > 0n) {
+      slicesLeft -= 1;
+      if (slicesLeft === 0) return [placeSell(state, qty, 'core')];
+      return [placeSell(state, qtyWorthUsd(state, positionUsd / (slicesLeft + 1)), 'core')];
     } else {
-      transLeft = 0;
+      slicesLeft = 0;
     }
   }
 
-  // Pace backstop: keep the fill cadence the race guardrail needs. A dust
-  // residue under DUST counts as flat.
-  const active = barsSeen < ACTIVE_BARS;
-  const paceMin = active ? PACE_MIN : LATE_PACE_MIN;
-  const paceWindow = active ? PACE_WINDOW : LATE_PACE_WINDOW;
-  if (barsSeen > PACE_START && recentFills(paceWindow) < paceMin) {
-    if (posVal > PACE_SLICE) {
-      paceState = 2;
-      paceBar = barsSeen;
-      return [sellOrder(state, qtyForValue(state, PACE_SLICE), 'pace')];
+  // Pace backstop: if our recent fill count is under the floor for the
+  // current phase of the run, open one small round-trip leg.
+  const earlyPhase = ticks < ACTIVE_UNTIL;
+  const wanted = earlyPhase ? ACTIVE_WANT : LATE_WANT;
+  const span = earlyPhase ? ACTIVE_SPAN : LATE_SPAN;
+  if (ticks > ROTATION_FROM && fillsInLast(span) < wanted) {
+    if (positionUsd > ROTATION_USD) {
+      rotation = 2;
+      rotationBar = ticks;
+      return [placeSell(state, qtyWorthUsd(state, ROTATION_USD), 'pace')];
     }
-    if (posVal < DUST && cash >= PACE_SLICE) {
-      paceState = 1;
-      paceBar = barsSeen;
-      return [buyOrder(state, PACE_SLICE, 'pace')];
+    if (positionUsd < DUST_USD && cash >= ROTATION_USD) {
+      rotation = 1;
+      rotationBar = ticks;
+      return [placeBuy(state, ROTATION_USD, 'pace')];
     }
   }
+
   return [];
 }
 
-await runBars({ onBatch });
+await runBars({ onBatch: decide });

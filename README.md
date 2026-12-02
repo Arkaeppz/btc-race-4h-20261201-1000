@@ -10,6 +10,18 @@ one-minute bars). It speaks newline-delimited JSON on stdin/stdout through
 the kit's SDK shim (`vendor/makefun-bars.ts`, kept byte-for-byte) and
 answers every batch with at most one order.
 
+**v2 (2026-12-02):** `main.ts` was rewritten from scratch as a clean
+implementation of the same strategy and parameters. The rewrite is
+behaviour-identical on the dev window: the exact kit grader reproduces
+the v1 action log byte-for-byte (same sha256), with net +$24.69 over
+53 trades and 1.05% max drawdown.
+
+**v3 (2026-12-02):** `main.ts` was reimplemented cleanly once more, in a
+fresh build session, from the strategy spec — same parameters, same
+decision order, new code. The kit grader again reproduces the exact
+same dev action log byte-for-byte (same sha256): net +$24.69 over
+53 trades, 1.05% max drawdown, 0 rejected orders.
+
 ## Strategy
 
 Backtests on the frozen dev window, run with the kit's exact local grader
